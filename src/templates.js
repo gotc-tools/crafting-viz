@@ -44,7 +44,7 @@ export const RECIPES = {
     { name: 'CT Pants', ct: true, mats: { kingswoodOak: 6, wildfire: 6, hide: 6 } },
     { name: 'CT Boots', ct: true, mats: { ironwood: 6, goldenheartWood: 6, wildfire: 6 } },
     { name: 'CT Ring', ct: true, mats: { weirwood: 6, leatherStraps: 6, blackIron: 6 } },
-    { name: 'CT Sword', ct: true, mats: { ironwood: 6, weirwood: 6, wildfire: 6 } },
+    { name: 'CT Sword', ct: true, mats: { ironwood: 6, goldenheartWood: 6, wildfire: 6 } },
     { name: 'Wooden Bucket', ct: false, mats: { weirwood: 10, kingswoodOak: 10 } },
     { name: 'Leather Vest', ct: false, mats: { hide: 10, leatherStraps: 10 } },
     { name: 'Flax Legwraps', ct: false, mats: { milkOfThePoppy: 10, goldenheartWood: 10 } },
@@ -87,6 +87,311 @@ export const RECIPES = {
     { name: 'Short Bow', ct: false, mats: { goldenheartWood: 30, silk: 30 } },
   ],
 };
+
+/* ── L15-L45 Rolling Recipes ────────────────────────────────────────────
+   Quantities are in POOR units per craft.
+   Actual poor cost when using quality Q materials = qty × 4^Q
+   ──────────────────────────────────────────────────────────────────── */
+
+const CT_3SLOT = [
+  { name: 'CT Helm', mats: ['kingswoodOak', 'wildfire', 'hide'] },
+  { name: 'CT Ring', mats: ['ironwood', 'goldenheartWood', 'wildfire'] },
+  { name: 'CT Boots', mats: ['milkOfThePoppy', 'hide', 'ironwood'] },
+  { name: 'CT Pants', mats: ['weirwood', 'leatherStraps', 'blackIron'] },
+  { name: 'CT Chestplate', mats: ['silk', 'blackIron', 'copperBar'] },
+  { name: 'CT Sword', mats: ['copperBar', 'dragonglass', 'leatherStraps'] },
+];
+
+const CT_4SLOT = [
+  { name: 'CT Helm', mats: ['kingswoodOak', 'wildfire', 'hide', 'milkOfThePoppy'] },
+  { name: 'CT Chestplate', mats: ['silk', 'blackIron', 'copperBar', 'dragonglass'] },
+  { name: 'CT Pants', mats: ['weirwood', 'leatherStraps', 'blackIron', 'silk'] },
+  { name: 'CT Boots', mats: ['milkOfThePoppy', 'hide', 'ironwood', 'goldenheartWood'] },
+  { name: 'CT Ring', mats: ['ironwood', 'goldenheartWood', 'wildfire', 'kingswoodOak'] },
+  { name: 'CT Sword', mats: ['copperBar', 'dragonglass', 'leatherStraps', 'weirwood'] },
+];
+
+function makeRecipes(templates, qty) {
+  return templates.map(t => ({
+    name: t.name, ct: true,
+    mats: Object.fromEntries(t.mats.map(m => [m, qty])),
+  }));
+}
+
+export const ROLLING_RECIPES = {
+  15: [
+    { name: 'Well-Heeled Shoes', ct: false, mats: { weirwood: 120, silk: 120, dragonglass: 120 } },
+    { name: 'Steel-Toed Stompers', ct: false, mats: { blackIron: 120, goldenheartWood: 120, weirwood: 120 } },
+    ...makeRecipes(CT_3SLOT, 120),
+  ],
+  20: makeRecipes(CT_3SLOT, 400),
+  25: makeRecipes(CT_4SLOT, 1200),
+  30: makeRecipes(CT_4SLOT, 3000),
+  35: makeRecipes(CT_4SLOT, 12000),
+  40: makeRecipes(CT_4SLOT, 45000),
+  45: makeRecipes(CT_4SLOT, 120000),
+};
+
+export const ROLLING_LEVELS = [15, 20, 25, 30, 35, 40, 45];
+
+/* ── Multi-level chain balancer ────────────────────────────────────── */
+
+/**
+ * Compute crafting probability weights (inlined from engine to avoid circular dep).
+ * mats = array of quality indices, templ = template quality (5 = legendary).
+ */
+function craftProbs(mats, templ) {
+  const counts = {};
+  for (const m of mats) counts[m] = (counts[m] || 0) + 1;
+  const lo = Math.min(Math.min(...mats), templ);
+  const hi = Math.max(Math.max(...mats), templ);
+  const W = [0, 0, 0, 0, 0, 0];
+  for (let q = lo; q <= hi; q++) {
+    W[q] = 2 * (counts[q] || 0) + (hi - q) + (q === templ ? 2 * mats.length : 0);
+  }
+  const total = W.reduce((a, b) => a + b, 0);
+  return W.map(w => w / total);
+}
+
+/**
+ * Expected legendary output from N crafts, using continuous combining.
+ */
+function expectedLegs(numCrafts, probs) {
+  const c = probs.map(p => numCrafts * p);
+  for (let q = 0; q < 5; q++) {
+    const up = c[q] / 4;
+    c[q] = 0;
+    c[q + 1] += up;
+  }
+  return c[5];
+}
+
+/**
+ * LP for a single L15+ level: allocate numCrafts across recipes
+ * to minimize remaining imbalance, working in poor-M units.
+ */
+function solveLevelLP(invPoorM, recipes, numCrafts, qualityExp) {
+  const model = {
+    optimize: 'objective', opType: 'min',
+    constraints: {}, variables: {},
+  };
+
+  model.constraints['sumCrafts'] = { min: numCrafts, max: numCrafts };
+
+  for (const mat of MAT_KEYS) {
+    model.constraints[`zmx_${mat}`] = { min: invPoorM[mat] || 0 };
+    model.constraints[`zmn_${mat}`] = { max: invPoorM[mat] || 0 };
+  }
+
+  const zMax = { objective: 1 };
+  const zMin = { objective: -1 };
+  for (const mat of MAT_KEYS) { zMax[`zmx_${mat}`] = 1; zMin[`zmn_${mat}`] = 1; }
+  model.variables['zMax'] = zMax;
+  model.variables['zMin'] = zMin;
+
+  for (let i = 0; i < recipes.length; i++) {
+    const v = { sumCrafts: 1 };
+    for (const [mat, qty] of Object.entries(recipes[i].mats)) {
+      const costPM = qty * qualityExp / 1_000_000;
+      v[`zmx_${mat}`] = (v[`zmx_${mat}`] || 0) + costPM;
+      v[`zmn_${mat}`] = (v[`zmn_${mat}`] || 0) + costPM;
+    }
+    model.variables[`x_${i}`] = v;
+  }
+
+  const result = solver.Solve(model);
+  if (!result.feasible) return null;
+
+  const counts = recipes.map((_, i) => Math.round(result[`x_${i}`] || 0));
+  const sum = counts.reduce((a, b) => a + b, 0);
+  if (sum !== numCrafts) {
+    const maxIdx = counts.indexOf(Math.max(...counts));
+    counts[maxIdx] += numCrafts - sum;
+  }
+  return counts;
+}
+
+/**
+ * Swap refinement for a single L15+ level (poor-M units).
+ */
+function swapRefineLevel(invPoorM, recipes, counts, numCrafts, qualityExp) {
+  const matIdx = {};
+  MAT_KEYS.forEach((m, i) => { matIdx[m] = i; });
+
+  const recMats = recipes.map(r => {
+    const v = new Float64Array(12);
+    for (const [mat, qty] of Object.entries(r.mats))
+      v[matIdx[mat]] = qty * qualityExp / 1_000_000;
+    return v;
+  });
+
+  const invArr = new Float64Array(12);
+  MAT_KEYS.forEach((m, i) => { invArr[i] = invPoorM[m] || 0; });
+
+  function computeRem() {
+    const rem = new Float64Array(invArr);
+    for (let i = 0; i < counts.length; i++) {
+      if (counts[i] === 0) continue;
+      for (let m = 0; m < 12; m++) rem[m] -= recMats[i][m] * counts[i];
+    }
+    return rem;
+  }
+
+  function rangeScore(rem) {
+    let lo = Infinity, hi = -Infinity, penalty = 0;
+    for (let m = 0; m < 12; m++) {
+      if (rem[m] < -0.001) penalty += -rem[m] * 1e6;
+      if (rem[m] < lo) lo = rem[m];
+      if (rem[m] > hi) hi = rem[m];
+    }
+    return penalty + (hi - lo);
+  }
+
+  let rem = computeRem();
+  let score = rangeScore(rem);
+
+  const maxIter = Math.min(3000, Math.max(200, Math.round(30000 / Math.max(numCrafts, 1))));
+  let improved = true, iter = 0;
+  while (improved && iter < maxIter) {
+    improved = false; iter++;
+    for (let from = 0; from < counts.length; from++) {
+      if (counts[from] < 1) continue;
+      for (let to = 0; to < counts.length; to++) {
+        if (from === to) continue;
+        for (let m = 0; m < 12; m++) rem[m] += (recMats[from][m] - recMats[to][m]);
+        const s = rangeScore(rem);
+        if (s < score - 0.0001) {
+          counts[from]--; counts[to]++;
+          score = s; improved = true;
+          if (counts[from] < 1) break;
+        } else {
+          for (let m = 0; m < 12; m++) rem[m] -= (recMats[from][m] - recMats[to][m]);
+        }
+      }
+    }
+  }
+
+  return computeRem();
+}
+
+/**
+ * Balance materials across the full L1→target chain.
+ *
+ * @param {Object} inventoryPoorM - material inventory in millions of poor
+ * @param {number} startLevel - 0 = from scratch, 10/15/20/... = have templates at that level
+ * @param {number} startCount - number of templates at startLevel (or L10s to produce if 0)
+ * @param {number} targetLevel - target level (10, 15, 20, ..., 45)
+ * @param {Object} strategy - { 15: { mats: [q,q,q], adv: null }, 20: {...}, ... }
+ * @returns {Object} chain results
+ */
+export function balanceChain(inventoryPoorM, startLevel, startCount, targetLevel, strategy) {
+  const levels = {};
+  const avail = {};
+  for (const k of MAT_KEYS) avail[k] = inventoryPoorM[k] || 0;
+
+  let currentTemplates = startCount;
+
+  // Phase 1: L1-L10 production (if starting from scratch)
+  if (startLevel === 0) {
+    if (targetLevel >= 10) {
+      const l1_10 = balanceMaterials({ ...avail }, currentTemplates);
+      if (!l1_10.feasible) {
+        return { feasible: false, reason: `Cannot produce ${currentTemplates} L10 templates from inventory.`, levels };
+      }
+      levels[1] = l1_10.levelSummaries[1];
+      levels[5] = l1_10.levelSummaries[5];
+      levels[10] = l1_10.levelSummaries[10];
+      // Deduct consumed materials
+      for (const k of MAT_KEYS) avail[k] = l1_10.remainingPoorM[k];
+    }
+  }
+
+  // Phase 2: L15+ rolling
+  const rollStart = startLevel === 0 ? 15 : startLevel + 5;
+  for (const lv of ROLLING_LEVELS) {
+    if (lv < rollStart || lv > targetLevel) continue;
+    if (currentTemplates < 1) {
+      levels[lv] = { entries: [], totalCrafts: 0, templatesIn: 0, legendariesOut: 0, consumed: {} };
+      break;
+    }
+
+    const numCrafts = Math.floor(currentTemplates);
+    const recipes = ROLLING_RECIPES[lv];
+    const strat = strategy[lv] || { mats: Array(Object.keys(recipes[0].mats).length).fill(2) };
+    const quality = strat.mats[0]; // uniform quality across slots
+    const qualityExp = Math.pow(4, quality);
+
+    // LP allocation
+    let counts = solveLevelLP(avail, recipes, numCrafts, qualityExp);
+    if (!counts) {
+      // Can't afford all crafts — find max feasible
+      let lo = 0, hi = numCrafts;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (solveLevelLP(avail, recipes, mid, qualityExp)) lo = mid;
+        else hi = mid - 1;
+      }
+      if (lo === 0) {
+        levels[lv] = {
+          entries: [], totalCrafts: 0, templatesIn: numCrafts,
+          legendariesOut: 0, consumed: {}, insufficientMats: true,
+          affordable: 0,
+        };
+        break;
+      }
+      counts = solveLevelLP(avail, recipes, lo, qualityExp);
+      levels[lv] = levels[lv] || {};
+      levels[lv].insufficientMats = true;
+      levels[lv].affordable = lo;
+    }
+
+    const actualCrafts = counts.reduce((a, b) => a + b, 0);
+
+    // Swap refine
+    const rem = swapRefineLevel(avail, recipes, counts, actualCrafts, qualityExp);
+
+    // Build level result
+    const consumed = {};
+    for (const k of MAT_KEYS) {
+      consumed[k] = avail[k] - rem[MAT_KEYS.indexOf(k)];
+      avail[k] = Math.max(0, rem[MAT_KEYS.indexOf(k)]);
+    }
+
+    const entries = [];
+    for (let i = 0; i < recipes.length; i++) {
+      if (counts[i] > 0) entries.push({ name: recipes[i].name, count: counts[i] });
+    }
+    entries.sort((a, b) => b.count - a.count);
+
+    // Expected legendaries out
+    const numSlots = Object.keys(recipes[0].mats).length;
+    const probs = craftProbs(Array(numSlots).fill(quality), 5);
+    const legsOut = expectedLegs(actualCrafts, probs);
+    const pLeg = probs[5];
+
+    levels[lv] = {
+      ...levels[lv],
+      entries, totalCrafts: actualCrafts, templatesIn: numCrafts,
+      legendariesOut: legsOut, pLeg, consumed,
+      qualityUsed: quality, qualityExp,
+    };
+
+    currentTemplates = legsOut;
+  }
+
+  // Compute totals
+  const totalConsumed = {};
+  for (const k of MAT_KEYS) totalConsumed[k] = (inventoryPoorM[k] || 0) - avail[k];
+
+  return {
+    feasible: true,
+    levels,
+    remaining: avail,
+    totalConsumed,
+    finalTemplates: currentTemplates,
+    finalLevel: targetLevel,
+  };
+}
 
 export function poorToLegendary(poorMillions) {
   return Math.floor(poorMillions * 1_000_000 / POOR_PER_LEGENDARY);
